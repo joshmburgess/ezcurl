@@ -1,0 +1,951 @@
+#!/usr/bin/env bash
+#
+# ezcurl - a friendlier front end to curl, with an interactive mode.
+#
+# Requires bash 4.4 or newer.
+#
+# Usage:
+#   ezcurl <command> [arguments...]   run a single command
+#   ezcurl                            open the interactive shell
+#   ezcurl <curl options>             pass everything straight to curl
+#
+# Everything this script sends to curl is visible in the "Equivalent command"
+# line of `ezcurl explain`, so the wrapper never hides what it is doing.
+
+readonly EZCURL_VERSION='2.0.0'
+readonly EZCURL_PROG=${0##*/}
+readonly EZCURL_EXIT_USAGE=2
+
+# Colour codes, filled in by init_colours. Empty strings mean "no colour".
+BOLD=''
+DIM=''
+RESET=''
+CYAN=''
+GREEN=''
+YELLOW=''
+RED=''
+
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+
+# Print an informational line to stderr
+#
+# Parameters:
+#   $@ - Text to print
+log() {
+    printf '%s\n' "$*" >&2
+}
+
+# Print an error prefixed with the program name, to stderr
+#
+# Parameters:
+#   $@ - Error text
+log_error() {
+    printf '%s: %s\n' "$EZCURL_PROG" "$*" >&2
+}
+
+# Print an error and exit because something went wrong at runtime
+#
+# Parameters:
+#   $@ - Error text
+bail() {
+    log_error "$*"
+    exit 1
+}
+
+# Print an error and exit because the arguments were wrong
+#
+# Parameters:
+#   $@ - Error text
+usage_error() {
+    log_error "$*"
+    log "Try '$EZCURL_PROG help' for usage."
+    exit "$EZCURL_EXIT_USAGE"
+}
+
+# Return success when a command exists on PATH
+#
+# Parameters:
+#   $1 - Command name
+#
+# Returns:
+#   0 - Command found
+#   1 - Command not found
+have() {
+    command -v -- "$1" >/dev/null 2>&1
+}
+
+# Decide whether colour is wanted and set the escape code globals
+#
+# Environment:
+#   EZCURL_COLOR - auto (default), always, or never
+#   NO_COLOR     - any value disables colour unless EZCURL_COLOR=always
+init_colours() {
+    local mode=${EZCURL_COLOR:-auto}
+
+    if [[ $mode != 'always' ]]; then
+        if [[ $mode == 'never' || -n ${NO_COLOR:-} || ! -t 1 ]]; then
+            return 0
+        fi
+    fi
+
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    RESET=$'\033[0m'
+    CYAN=$'\033[36m'
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    RED=$'\033[31m'
+}
+
+# Print the absolute path of this script, following symlinks when possible
+#
+# Output:
+#   Absolute path on stdout
+self_path() {
+    local script_path=${BASH_SOURCE[0]}
+    local resolved=''
+
+    if resolved=$(readlink -f -- "$script_path" 2>/dev/null) && [[ -n $resolved ]]; then
+        printf '%s\n' "$resolved"
+    else
+        printf '%s\n' "$script_path"
+    fi
+}
+
+# Print the directory holding shell history and the generated rcfile
+#
+# Environment:
+#   XDG_STATE_HOME - Base for state files, defaults to ~/.local/state
+#
+# Output:
+#   Directory path on stdout
+state_dir() {
+    local base=${XDG_STATE_HOME:-$HOME/.local/state}
+    local directory="$base/ezcurl"
+
+    mkdir -p -- "$directory" 2>/dev/null || log_error "cannot create $directory"
+    printf '%s\n' "$directory"
+}
+
+# Pick a colour for an HTTP status code
+#
+# Parameters:
+#   $1 - Three digit status code
+#
+# Output:
+#   Escape code, or an empty string when colour is disabled
+status_colour() {
+    case $1 in
+        2*) printf '%s' "$GREEN" ;;
+        3*) printf '%s' "$CYAN" ;;
+        4*) printf '%s' "$YELLOW" ;;
+        *) printf '%s' "$RED" ;;
+    esac
+}
+
+# Print one help row: command, usage, description
+#
+# Parameters:
+#   $1 - Command name
+#   $2 - Usage summary
+#   $3 - Description
+help_row() {
+    printf '  %s%-8s%s %-24s %s\n' "$CYAN" "$1" "$RESET" "$2" "$3"
+}
+
+# Quote an argument list so it can be pasted back into a shell
+#
+# Parameters:
+#   $@ - Words to quote
+#
+# Output:
+#   Single line, space separated, on stdout
+quote_args() {
+    local word=''
+    local quoted=()
+
+    for word in "$@"; do
+        quoted+=("$(printf '%q' "$word")")
+    done
+
+    printf '%s' "${quoted[*]}"
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+# Return success when the curl arguments already choose where output goes
+#
+# Parameters:
+#   $@ - Curl arguments
+#
+# Returns:
+#   0 - The caller wants raw curl behaviour
+#   1 - Nothing in the arguments needs raw handling
+get_wants_passthrough() {
+    local argument=''
+
+    for argument in "$@"; do
+        case $argument in
+            -o|--output|--output=*|-O|--remote-name|-i|--include|-I|--head)
+                return 0
+                ;;
+            -w|--write-out|--write-out=*)
+                return 0
+                ;;
+        esac
+    done
+
+    return 1
+}
+
+# Print a summary of a response instead of dumping its body
+#
+# Parameters:
+#   $1 - File holding the response headers
+#   $2 - File holding the response body
+#   $3 - Human readable label for the content type
+#
+# Output:
+#   Status, size and page title on stdout, plus a hint about --raw
+show_body_summary() {
+    local header_file=${1}
+    local body_file=${2}
+    local label=${3}
+
+    local status=''
+    local size_bytes=0
+    local size_human=''
+    local title=''
+
+    status=''
+    status=$(grep -i '^HTTP/' "$header_file" | tail -n1 | awk '{print $2}') || status=''
+
+    size_bytes=$(wc -c <"$body_file")
+    size_human=$(numfmt --to=iec "$size_bytes" 2>/dev/null || printf '%s bytes' "$size_bytes")
+
+    title=''
+    title=$(grep -o -i -m1 '<title>[^<]*' "$body_file" 2>/dev/null |
+        head -n1 | sed 's/<title>//i') || title=''
+
+    printf '  %s%s%s  %s  %s%s%s\n' \
+        "$(status_colour "$status")" "$status" "$RESET" \
+        "$size_human" \
+        "$BOLD" "${title:-$label}" "$RESET"
+
+    printf '  %sNot printed. Use --raw to print it, or save <url> [file] to keep it.%s\n' \
+        "$DIM" "$RESET"
+}
+
+# GET a URL, following redirects
+#
+# Parameters:
+#   $@ - [--raw] URL followed by any curl arguments
+#
+# Returns:
+#   0 - Request completed
+#   n - curl's exit code
+#
+# Output:
+#   On a terminal, JSON is pretty printed, HTML and binary bodies are
+#   summarised, and plain text is printed in full. Output that is piped,
+#   redirected, or given an output flag is passed through unchanged.
+cmd_get() {
+    local raw=0
+
+    if [[ ${1:-} == '--raw' ]]; then
+        raw=1
+        shift
+    fi
+
+    if [[ $# -eq 0 ]]; then
+        usage_error 'get needs a URL'
+    fi
+
+    if [[ $raw -eq 1 || ! -t 1 ]] || get_wants_passthrough "$@"; then
+        curl -sSL "$@"
+        return
+    fi
+
+    local header_file=''
+    local body_file=''
+    header_file=$(mktemp "${TMPDIR:-/tmp}/ezcurl.head.XXXXXX") || bail 'cannot create a temporary file'
+    body_file=$(mktemp "${TMPDIR:-/tmp}/ezcurl.body.XXXXXX") || bail 'cannot create a temporary file'
+
+    local curl_rc=0
+    curl -sSL -D "$header_file" -o "$body_file" "$@" || curl_rc=$?
+
+    if [[ $curl_rc -ne 0 ]]; then
+        log_error "request failed: curl exited with $curl_rc"
+        rm -f -- "$header_file" "$body_file"
+        return "$curl_rc"
+    fi
+
+    local content_type=''
+    content_type=$(grep -i '^content-type:' "$header_file" 2>/dev/null |
+        tail -n1 | cut -d: -f2- | tr -d ' \r') || content_type=''
+
+    local size_bytes=0
+    size_bytes=$(wc -c <"$body_file")
+
+    case $content_type in
+        '')
+            cat "$body_file"
+            ;;
+        *json*)
+            if have jq; then
+                if [[ -n $BOLD ]]; then
+                    jq -C . "$body_file" 2>/dev/null || cat "$body_file"
+                else
+                    jq . "$body_file" 2>/dev/null || cat "$body_file"
+                fi
+            else
+                cat "$body_file"
+            fi
+            ;;
+        text/html*|application/xhtml*)
+            if [[ $size_bytes -eq 0 ]]; then
+                show_body_summary "$header_file" "$body_file" 'empty page'
+            else
+                show_body_summary "$header_file" "$body_file" 'HTML page'
+            fi
+            ;;
+        text/*)
+            cat "$body_file"
+            ;;
+        *)
+            show_body_summary "$header_file" "$body_file" "$content_type"
+            ;;
+    esac
+
+    rm -f -- "$header_file" "$body_file"
+}
+
+# Send a JSON request, pretty printing the response on a terminal
+#
+# Parameters:
+#   $@ - [--raw] [method] <url> [data] [curl arguments]
+#
+# Returns:
+#   0 - Request completed
+#   n - curl's exit code
+#
+# Output:
+#   Response body on stdout. Pretty printed with jq when stdout is a terminal
+#   and jq is installed, otherwise passed through unchanged.
+cmd_json() {
+    local pretty=1
+
+    if [[ ${1:-} == '--raw' ]]; then
+        pretty=0
+        shift
+    fi
+
+    if [[ $# -eq 0 ]]; then
+        usage_error 'json needs a URL'
+    fi
+
+    local method='GET'
+    local explicit_method=0
+    local first=${1}
+    local upper=${first^^}
+
+    case $upper in
+        GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)
+            method=$upper
+            explicit_method=1
+            shift
+            ;;
+    esac
+
+    if [[ $# -eq 0 ]]; then
+        usage_error 'json needs a URL'
+    fi
+
+    local url=${1}
+    shift
+
+    local data=''
+    local have_data=0
+
+    if [[ $# -gt 0 ]] && [[ ${1} != -* || ${1} == '-' ]]; then
+        data=${1}
+        have_data=1
+        shift
+
+        # A body with no stated method is a POST, matching the old interface
+        if [[ $explicit_method -eq 0 ]]; then
+            method='POST'
+        fi
+    fi
+
+    if [[ $have_data -eq 1 && $data == '-' ]]; then
+        data=$(cat)
+    fi
+
+    local -a curl_args=(-sS -H 'Accept: application/json')
+
+    if [[ $have_data -eq 1 ]]; then
+        curl_args+=(-X "$method" -H 'Content-Type: application/json' -d "$data")
+    elif [[ $method != 'GET' ]]; then
+        curl_args+=(-X "$method")
+    fi
+
+    curl_args+=("$url")
+
+    if [[ $# -gt 0 ]]; then
+        curl_args+=("$@")
+    fi
+
+    if [[ $pretty -eq 0 || ! -t 1 || -z $(command -v jq) ]]; then
+        curl "${curl_args[@]}"
+        return
+    fi
+
+    local tmp_file=''
+    tmp_file=$(mktemp "${TMPDIR:-/tmp}/ezcurl.XXXXXX") || bail 'cannot create a temporary file'
+
+    local curl_rc=0
+    curl "${curl_args[@]}" >"$tmp_file" || curl_rc=$?
+
+    if [[ $curl_rc -ne 0 ]]; then
+        cat "$tmp_file"
+        rm -f -- "$tmp_file"
+        return "$curl_rc"
+    fi
+
+    if jq . "$tmp_file" >/dev/null 2>&1; then
+        if [[ -n $BOLD ]]; then
+            jq -C . "$tmp_file"
+        else
+            jq . "$tmp_file"
+        fi
+    else
+        cat "$tmp_file"
+    fi
+
+    rm -f -- "$tmp_file"
+}
+
+# Show response headers only, using a HEAD request
+#
+# Parameters:
+#   $@ - URL followed by any curl arguments
+cmd_headers() {
+    if [[ $# -eq 0 ]]; then
+        usage_error 'headers needs a URL'
+    fi
+
+    curl -sSIL "$@"
+}
+
+# Print only the final HTTP status code
+#
+# Parameters:
+#   $@ - URL followed by any curl arguments
+#
+# Returns:
+#   0 - Status was 2xx
+#   1 - Status was anything else
+#   n - curl's exit code when the request could not be completed
+#
+# Output:
+#   Three digit status code on stdout, bare so it can be captured
+cmd_status() {
+    if [[ $# -eq 0 ]]; then
+        usage_error 'status needs a URL'
+    fi
+
+    local status_code=''
+    local curl_rc=0
+
+    status_code=$(curl -sSL -o /dev/null -w '%{http_code}' "$@") || curl_rc=$?
+
+    if [[ $curl_rc -ne 0 ]]; then
+        log_error "request failed: curl exited with $curl_rc"
+        return "$curl_rc"
+    fi
+
+    printf '%s%s%s\n' "$(status_colour "$status_code")" "$status_code" "$RESET"
+
+    if [[ $status_code != 2* ]]; then
+        return 1
+    fi
+
+    return 0
+}
+
+# Download a file, to the remote filename or a path you give
+#
+# Parameters:
+#   $@ - URL, optional output path, then any curl arguments
+cmd_save() {
+    if [[ $# -eq 0 ]]; then
+        usage_error 'save needs a URL'
+    fi
+
+    local url=${1}
+    shift
+
+    local -a curl_args=(-fSL --progress-bar)
+
+    if [[ $# -gt 0 && ${1} != -* ]]; then
+        curl_args+=(-o "$1")
+        shift
+    else
+        curl_args+=(-O)
+    fi
+
+    curl_args+=("$url")
+
+    if [[ $# -gt 0 ]]; then
+        curl_args+=("$@")
+    fi
+
+    curl "${curl_args[@]}"
+}
+
+# Explain one curl argument
+#
+# Parameters:
+#   $1 - Flag or value as typed
+#   $2 - Plain English description
+explain_one() {
+    printf '  %s%-16s%s %s\n' "$CYAN" "$1" "$RESET" "$2"
+}
+
+# Explain a short flag cluster such as -sSIL, one letter at a time
+#
+# Parameters:
+#   $1 - Cluster, including the leading dash
+explain_cluster() {
+    local cluster=${1}
+    local position=0
+    local letter=''
+
+    for ((position = 1; position < ${#cluster}; position++)); do
+        letter=${cluster:position:1}
+
+        case $letter in
+            s) explain_one '-s' 'hide the progress meter and error text' ;;
+            S) explain_one '-S' 'show errors even when silent' ;;
+            f) explain_one '-f' 'exit 22 when the status is 400 or above' ;;
+            I) explain_one '-I' 'send HEAD and print response headers only' ;;
+            L) explain_one '-L' 'follow redirects' ;;
+            v) explain_one '-v' 'show the full request, response and TLS handshake' ;;
+            k) explain_one '-k' 'skip TLS certificate checks' ;;
+            i) explain_one '-i' 'include response headers in the output' ;;
+            O) explain_one '-O' 'save using the filename from the URL' ;;
+            l) explain_one '-l' 'list only the response headers' ;;
+            *) explain_one "-$letter" 'not a flag ezcurl knows about' ;;
+        esac
+    done
+}
+
+# Explain what a curl command line does
+#
+# Parameters:
+#   $@ - Curl arguments to break down
+cmd_explain() {
+    if [[ $# -eq 0 ]]; then
+        usage_error 'explain needs at least one curl argument'
+    fi
+
+    local -a argv=("$@")
+    local index=0
+    local argument=''
+    local value=''
+
+    printf '%sCurl argument breakdown%s\n' "$BOLD" "$RESET"
+
+    for ((index = 0; index < ${#argv[@]}; index++)); do
+        argument=${argv[index]}
+
+        case $argument in
+            -X|--request)
+                value=${argv[index + 1]:-?}
+                explain_one "$argument" "use the HTTP method $value"
+                index=$((index + 1))
+                ;;
+            -H|--header)
+                value=${argv[index + 1]:-?}
+                explain_one "$argument" "send the header $value"
+                index=$((index + 1))
+                ;;
+            -d|--data|--data-raw|--data-binary)
+                value=${argv[index + 1]:-?}
+                explain_one "$argument" "send the body $value"
+                index=$((index + 1))
+                ;;
+            -o|--output)
+                value=${argv[index + 1]:-?}
+                explain_one "$argument" "write the response to $value"
+                index=$((index + 1))
+                ;;
+            --*=*)
+                explain_one "${argument%%=*}" "set it to ${argument#*=}"
+                ;;
+            -O|--remote-name)
+                explain_one "$argument" 'save using the filename from the URL'
+                ;;
+            -I|--head)
+                explain_one "$argument" 'send HEAD and print response headers only'
+                ;;
+            -L|--location)
+                explain_one "$argument" 'follow redirects'
+                ;;
+            -s|--silent)
+                explain_one "$argument" 'hide the progress meter and error text'
+                ;;
+            -S|--show-error)
+                explain_one "$argument" 'show errors even when silent'
+                ;;
+            -f|--fail)
+                explain_one "$argument" 'exit 22 when the status is 400 or above'
+                ;;
+            -v|--verbose)
+                explain_one "$argument" 'show the full request, response and TLS handshake'
+                ;;
+            -k|--insecure)
+                explain_one "$argument" 'skip TLS certificate checks'
+                ;;
+            -i|--include)
+                explain_one "$argument" 'include response headers in the output'
+                ;;
+            --)
+                explain_one "$argument" 'everything after this is a URL or argument'
+                ;;
+            --*)
+                explain_one "$argument" 'not a flag ezcurl knows about'
+                ;;
+            http://*|https://*|*://*)
+                explain_one "$argument" 'target URL'
+                ;;
+            -*)
+                explain_cluster "$argument"
+                ;;
+            *)
+                explain_one "$argument" 'argument or value'
+                ;;
+        esac
+    done
+
+    printf '\n%sEquivalent curl command%s\n  curl %s\n' \
+        "$BOLD" "$RESET" "$(quote_args "${argv[@]}")"
+}
+
+# Build the prompt string used by the interactive shell
+#
+# Output:
+#   Prompt text on stdout, with readline escapes when colour is on
+shell_prompt() {
+    if [[ -n $CYAN ]]; then
+        printf '%s' '\[\e[1;36m\]ezcurl\[\e[0m\] \[\e[32m\]~\[\e[0m\] '
+    else
+        printf '%s' 'ezcurl ~ '
+    fi
+}
+
+# Write the bash rcfile that backs the interactive shell
+#
+# Parameters:
+#   $1 - Path to write
+#
+# Environment:
+#   EZCURL_SELF - Absolute path to this script, set by main
+generate_rcfile() {
+    local rc_path=${1}
+    local rc_dir=${rc_path%/*}
+
+    {
+        printf '# Generated by %s %s on every launch. Do not edit.\n' \
+            "$EZCURL_PROG" "$EZCURL_VERSION"
+        printf 'EZCURL_BIN=%q\n' "$EZCURL_SELF"
+        printf 'HISTFILE=%q\n' "$rc_dir/history"
+        printf 'HISTSIZE=5000\n'
+        printf 'HISTFILESIZE=5000\n'
+        printf "HISTCONTROL='ignoredups:erasedups'\n"
+        printf 'shopt -s histappend checkwinsize\n'
+        printf "PROMPT_COMMAND='history -a'\n"
+        printf 'PS1=%q\n' "$(shell_prompt)"
+
+        if [[ -z $BOLD ]]; then
+            printf 'export NO_COLOR=1\n'
+        fi
+
+        cat <<'RCFILE'
+
+get()     { "$EZCURL_BIN" get "$@"; }
+post()    { "$EZCURL_BIN" json POST "$@"; }
+json()    { "$EZCURL_BIN" json "$@"; }
+headers() { "$EZCURL_BIN" headers "$@"; }
+status()  { "$EZCURL_BIN" status "$@"; }
+save()    { "$EZCURL_BIN" save "$@"; }
+explain() { "$EZCURL_BIN" explain "$@"; }
+help()    { "$EZCURL_BIN" help "$@"; }
+version() { "$EZCURL_BIN" version; }
+
+# A bare hostname goes to curl. Anything else gets a friendly nudge.
+command_not_found_handle() {
+    case ${1:-} in
+        *.*)
+            "$EZCURL_BIN" get "https://$1" "${@:2}"
+            ;;
+        *)
+            printf 'ezcurl: %s: not a command. Type help for commands, exit to leave.\n' \
+                "${1:-}" >&2
+            return 127
+            ;;
+    esac
+}
+
+# A typed URL contains a slash, so bash tries to run it as a file and never
+# calls the handler above. The DEBUG trap runs first and skips the command.
+# Only full URLs are matched, so relative paths still run normally.
+shopt -s extdebug
+
+__ezcurl_url_trap() {
+    local typed=${BASH_COMMAND:-}
+
+    # Only a bare word can be a typed URL. Anything with a space is a real
+    # command line, including the calls the functions above make.
+    case $typed in
+        *' '*) return 0 ;;
+        https://*|http://*)
+            "$EZCURL_BIN" get "$typed"
+            return 1
+            ;;
+    esac
+
+    return 0
+}
+
+trap '__ezcurl_url_trap' DEBUG
+RCFILE
+    } >"$rc_path"
+}
+
+# Open an interactive shell wired up to this script
+#
+# Environment:
+#   EZCURL_SELF - Absolute path to this script, set by main
+cmd_shell() {
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        usage_error 'the interactive shell needs a terminal'
+    fi
+
+    local shell_dir=''
+    shell_dir=$(state_dir)
+
+    local rc_path="$shell_dir/rc.bash"
+    generate_rcfile "$rc_path"
+
+    printf '\n%s%s %s%s interactive mode\n' \
+        "$BOLD" "$EZCURL_PROG" "$EZCURL_VERSION" "$RESET"
+    printf '  %shelp%s   show the commands\n' "$CYAN" "$RESET"
+    printf '  %sexit%s   leave the shell\n\n' "$CYAN" "$RESET"
+
+    exec bash --rcfile "$rc_path" -i
+}
+
+# Print the top level help
+show_help() {
+    printf '%s%s %s%s a friendlier front end to curl\n\n' \
+        "$BOLD" "$EZCURL_PROG" "$EZCURL_VERSION" "$RESET"
+
+    printf '%sUSAGE%s\n' "$BOLD" "$RESET"
+    printf '  %s %-26s %s\n' "$EZCURL_PROG" '<command> [arguments]' 'run one command'
+    printf '  %s %-26s %s\n' "$EZCURL_PROG" '' 'open the interactive shell'
+    printf '  %s %-26s %s\n\n' "$EZCURL_PROG" '<curl options>' 'pass everything straight to curl'
+
+    printf '%sCOMMANDS%s\n' "$BOLD" "$RESET"
+    help_row 'get'     '<url> [args]' 'GET a URL, summarising HTML on a terminal'
+    help_row 'json'    '<url> [data]' 'JSON request, pretty printed on a terminal'
+    help_row 'post'    '<url> <data>' 'JSON POST, shorthand for json POST'
+    help_row 'headers' '<url> [args]' 'Show response headers only'
+    help_row 'status'  '<url> [args]' 'Print only the HTTP status code'
+    help_row 'save'    '<url> [file]' 'Download to a file'
+    help_row 'explain' '<curl args>' 'Explain what curl flags actually do'
+    help_row 'shell'   '' 'Open the interactive shell'
+    help_row 'help'    '[command]' 'Show help, or help for one command'
+    help_row 'version' '' 'Show the version'
+    printf '\n'
+
+    printf '%sJSON ARGUMENTS%s\n' "$BOLD" "$RESET"
+    printf '  json [--raw] [method] <url> [data] [curl args]\n\n'
+    printf '    method   GET by default. One of GET POST PUT PATCH DELETE HEAD OPTIONS.\n'
+    printf '    data     A JSON string, @file to read one, or - to read stdin.\n'
+    printf '             Giving data with no method sends a POST.\n'
+    printf '    --raw    Skip pretty printing, even on a terminal.\n\n'
+
+    printf '%sENVIRONMENT%s\n' "$BOLD" "$RESET"
+    printf '  NO_COLOR          Disable colour when set to any value\n'
+    printf '  EZCURL_COLOR      auto (default), always, or never\n\n'
+
+    printf '%sEXAMPLES%s\n' "$BOLD" "$RESET"
+    printf '  %s headers example.com\n' "$EZCURL_PROG"
+    printf '  %s status https://example.com\n' "$EZCURL_PROG"
+    printf "  %s json POST https://api.example.com/v1/things '{\"name\":\"widget\"}'\n" "$EZCURL_PROG"
+    printf '  %s save https://example.com/releases/file.tar.gz\n' "$EZCURL_PROG"
+    printf '  %s explain -sSIL https://example.com\n' "$EZCURL_PROG"
+    printf '  %s -v https://example.com\n' "$EZCURL_PROG"
+}
+
+# Print help for a single command, falling back to the top level help
+#
+# Parameters:
+#   $1 - Command name
+show_command_help() {
+    case $1 in
+        get)
+            printf '%sget [--raw] <url> [curl args]%s\n\n' "$BOLD" "$RESET"
+            printf '  GET a URL with redirects followed and the progress meter hidden.\n'
+            printf '  On a terminal, JSON is pretty printed, plain text is printed,\n'
+            printf '  and HTML or binary bodies are summarised rather than dumped.\n'
+            printf '  Piped or redirected output is passed through untouched.\n'
+            printf '  --raw always prints the full body.\n\n'
+            printf '  %s get https://example.com/api/status\n' "$EZCURL_PROG"
+            printf '  %s get --raw https://example.com | head -40\n' "$EZCURL_PROG"
+            ;;
+        json|post)
+            printf '%sjson [--raw] [method] <url> [data] [curl args]%s\n\n' "$BOLD" "$RESET"
+            printf '  Send a JSON request with Accept and Content-Type set.\n'
+            printf '  The method defaults to GET, or POST when data is given.\n'
+            printf '  Data may be a string, @file, or - to read stdin.\n'
+            printf '  The response is pretty printed when stdout is a terminal and\n'
+            printf '  jq is installed. --raw turns that off.\n\n'
+            printf "  %s json GET https://api.example.com/me\n" "$EZCURL_PROG"
+            printf "  %s json POST https://api.example.com/me '{\"name\":\"bob\"}'\n" "$EZCURL_PROG"
+            printf "  %s json --raw PUT https://api.example.com/me @body.json\n" "$EZCURL_PROG"
+            ;;
+        headers)
+            printf '%sheaders <url> [curl args]%s\n\n' "$BOLD" "$RESET"
+            printf '  Send a HEAD request and print the response headers.\n'
+            printf '  Some servers reject HEAD, use get with -i for those.\n'
+            ;;
+        status)
+            printf '%sstatus <url> [curl args]%s\n\n' "$BOLD" "$RESET"
+            printf '  Print the three digit status code on stdout, nothing else.\n'
+            printf '  Exits 0 for 2xx, 1 for anything else, and curl exit codes\n'
+            printf '  when the request itself could not be made.\n\n'
+            printf '  %s status https://example.com && echo up\n' "$EZCURL_PROG"
+            ;;
+        save)
+            printf '%ssave <url> [file] [curl args]%s\n\n' "$BOLD" "$RESET"
+            printf '  Download to the remote filename, or to the path you give.\n'
+            printf '  Fails on HTTP errors and resumes nothing.\n'
+            ;;
+        explain)
+            printf '%sexplain <curl args>%s\n\n' "$BOLD" "$RESET"
+            printf '  Break a curl command line into its flags, one line each.\n'
+            printf '  Short flag clusters such as -sSIL are split and explained.\n'
+            ;;
+        shell)
+            printf '%sshell%s\n\n' "$BOLD" "$RESET"
+            printf '  Open an interactive bash shell where the commands above are\n'
+            printf '  available as bare words, and a bare hostname is fetched.\n'
+            ;;
+        help)
+            printf '%shelp [command]%s\n\n' "$BOLD" "$RESET"
+            printf '  Show the top level help, or help for one command.\n'
+            ;;
+        version)
+            printf '%sversion%s\n\n' "$BOLD" "$RESET"
+            printf '  Print the ezcurl version.\n'
+            ;;
+        *)
+            show_help
+            ;;
+    esac
+}
+
+# Print the version
+show_version() {
+    printf '%s %s\n' "$EZCURL_PROG" "$EZCURL_VERSION"
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+# Parse the first argument and dispatch
+#
+# Parameters:
+#   $@ - Full command line
+main() {
+    set -e
+    set -u
+    set -o pipefail
+
+    init_colours
+
+    EZCURL_SELF=$(self_path)
+
+    local command=${1:-}
+
+    case $command in
+        '')
+            if [[ -t 0 && -t 1 ]]; then
+                cmd_shell
+            else
+                show_help
+            fi
+            ;;
+        -h|--help|help)
+            shift
+            if [[ $# -gt 0 ]]; then
+                show_command_help "$1"
+            else
+                show_help
+            fi
+            ;;
+        -V|--version|version)
+            show_version
+            ;;
+        shell)
+            shift
+            cmd_shell
+            ;;
+        get)
+            shift
+            cmd_get "$@"
+            ;;
+        post)
+            shift
+            cmd_json POST "$@"
+            ;;
+        json)
+            shift
+            cmd_json "$@"
+            ;;
+        headers)
+            shift
+            cmd_headers "$@"
+            ;;
+        status)
+            shift
+            cmd_status "$@"
+            ;;
+        save)
+            shift
+            cmd_save "$@"
+            ;;
+        explain)
+            shift
+            cmd_explain "$@"
+            ;;
+        -*)
+            exec curl "$@"
+            ;;
+        *)
+            usage_error "unknown command: $command"
+            ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "${0}" ]]; then
+    main "$@"
+fi
